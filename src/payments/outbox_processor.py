@@ -6,11 +6,13 @@ Auteurs : Gabriel C. Ullmann, Fabio Petrillo, 2025
 from datetime import datetime
 import requests
 import config
-from db import get_sqlalchemy_session
+from db import get_sqlalchemy_session, get_redis_conn
 from logger import Logger
 from orders.commands.order_event_producer import OrderEventProducer
 from orders.commands.write_order import modify_order
 from payments.models.outbox import Outbox
+
+PAYMENTS_TIMEOUT_SECONDS = 5
 
 class OutboxProcessor():
     """Process items in the outbox"""
@@ -54,12 +56,19 @@ class OutboxProcessor():
                 order = session.query(Outbox).filter(Outbox.order_id == outbox_item.order_id).first()
                 order.payment_id = data['payment_id']
                 session.commit()
-                # TODO: après la mise à jour à MySQL, il faut également mettre la commande à jour dans Redis
-                # Vous pouvez réutiliser le code présent dans OrderController, lignes 40-43
-                update_succeeded = modify_order(event_data["order_id"], True, order.payment_id)
-                event_data["payment_link"] = f"http://api-gateway:8080/payments-api/payments/process/{order.payment_id}"
+                # update MySQL : la commande reçoit son payment_link, mais elle n'est pas encore payée (is_paid inchangé)
+                update_succeeded = modify_order(event_data["order_id"], None, order.payment_id)
                 if not update_succeeded:
                     raise Exception(f"Erreur : la mise à jour de la commande après la génération du paiement a échoué.")
+                payment_link = f"http://api-gateway:8080/payments-api/payments/process/{order.payment_id}"
+                event_data["payment_id"] = order.payment_id
+                event_data["payment_link"] = payment_link
+
+                # update Redis, pour garder le modèle de lecture (Queries) synchronisé avec MySQL
+                r = get_redis_conn()
+                redis_order = r.hgetall(f"order:{event_data['order_id']}")
+                redis_order['payment_link'] = payment_link
+                r.hset(f"order:{event_data['order_id']}", mapping=redis_order)
             else:
                 text = payment_response.json() 
                 raise Exception(f"Error {payment_response.status_code} : {text}")
@@ -81,7 +90,8 @@ class OutboxProcessor():
         }
         payment_response = requests.post('http://api-gateway:8080/payments-api/payments',
             json=order_data,
-            headers={'Content-Type': 'application/json'}
+            headers={'Content-Type': 'application/json'},
+            timeout=PAYMENTS_TIMEOUT_SECONDS
         )
         return payment_response
       
